@@ -1,106 +1,85 @@
-# 主仓库说明（main）：稀疏化可收敛训练与披露合并版
+# 主仓库说明（main）：拓扑指针引擎实测与边界披露
 
-> 本文件用于将本轮“稀疏化可收敛训练”相关说明统一合并到主仓库根目录，作为对外与对内的一致披露入口。
+> 本文件为 H2Q-Evo 拓扑指针复用引擎验证结果的**唯一权威披露入口**。原 `SPARSIFICATION_CONVERGENCE_DISCLOSURE.md` 已精简为指向本文件的重定向页。
 
 ---
 
-## 0. 本次合并说明
+## 1. 结论（Reality-First 口径）
 
-本文件已合并以下相关说明主题：
-- “稀疏化本身有效的可收敛训练，是否构成积极有效模型展示”的结论；
-- 现有可验证证据与复核方法；
-- 可披露口径（可说 / 不可说）；
-- 后续补强路线。
+**`topo_verification.py` 仅验证一个纯 C 单源有界 BFS 指针图程序，不包含任何训练循环、梯度计算或模型收敛证据。**
 
-证据主入口（仓库内）：
+已验证工程事实：
+- 纯 C 拓扑指针引擎已通过 `gcc -Wall -Wextra -Werror`、AddressSanitizer、UndefinedBehaviorSanitizer 与 ThreadSanitizer 测试（零泄漏、零未定义行为、零数据竞争）；
+- 所有验证函数均执行真实数值断言（不再存在无条件 `return True`）；
+- 接受的 `morphism_count` 与剪枝的 `truncation_events` 互斥计数，无重复计数；`memory_bytes` 计入 `TopoNode` 结构体、已分配 `edge_capacity` 槽位及固定 65,536 槽 `BFSQueue` 缓冲区（约 512 KB）。
+
+明确不存在 / 未证明的内容：
+- **无训练与收敛**：`topo_verification.py` 中不存在模型训练、损失下降或梯度更新；
+- **非全图注意力 / 非全图扩展**：`propagate_from_origin` 从节点 0 出发执行单源有界 BFS（随机图节点精度 `precision ∈ [2..8]`，`max_steps=10`），受泰勒衰减 `1/s! < 1/2^p` 限制通常在深度 3–6 即终止——例如 `N=50000` 仅访问 **103** 个节点，反而少于 `N=10000` 的 **704** 个节点；
+- **无自动碰撞扩精度**：`propagate_from_origin` 仅统计 `collision_events`，不会自动调用 `expand_leftward_precision`（该函数已单独进行契约与边界测试）；
+- **无小规模内存优势**：计入固定 65,536 槽 `BFSQueue` 后，`N=100` 总内存为 **521.4 KB**，远高于 `100×100` float32 稠密矩阵的 **39.1 KB**（**-1234.80%**）；
+- **模型侧限制**：`h2q_project/train_constrained_knot_eval.py` 已修复为因果下一 token 移位目标（`inputs[:, :-1]` → `inputs[:, 1:]`），但 `H2Q_Knot_Kernel` 无跨时间步因果混合（修改位置 0 后位置 `>= 1` 输出最大差值为 `0.0`），目前仅作为逐位置字节级二元（bigram）基线；`max_dim` 需满足 `max_dim >= 4`、`max_dim % 4 == 0` 且 `max_dim // 4` 为 2 的幂。
+
+---
+
+## 2. 证据入口（仓库相对路径）
+
+- `h2q_project/topo_engine/topo_node.h` / `h2q_project/topo_engine/topo_node.c`
+- `h2q_project/topo_engine/topo_bridge.py`
 - `h2q_project/topo_engine/topo_verification.py`
 - `h2q_project/topo_engine/verification_report.json`
-
-当前任务环境下对应绝对路径：
-- `/home/runner/work/H2Q-Evo/H2Q-Evo/h2q_project/topo_engine/topo_verification.py`
-- `/home/runner/work/H2Q-Evo/H2Q-Evo/h2q_project/topo_engine/verification_report.json`
+- `h2q_project/test_topo_engine.py`
 
 ---
 
-## 1. 结论（直接回答）
+## 3. 实测指标与修复前基线记录
 
-**结论：该稀疏化收敛结果属于“积极有效的机制级模型展示”，但不构成“完整能力证明”。**
+### 3.1 修复后实测（WSL Ubuntu-22.04，无重复计数 + 含 `BFSQueue` 内存）
 
-成立依据：
-- 已有规模、内存、吞吐与重复性证据；
-- 中间机制可观测（传播、截断、碰撞）；
-- 结果可由固定脚本复核。
+- **单源有界 BFS（`max_steps=10`, `avg_edges=4`, `seed=42`, `precision ∈ [2..8]`）**：
+  - `N=100`：`morphisms=94`, `truncations=13`, `nodes_visited=95`, `queue_overflows=0`
+  - `N=500`：`morphisms=368`, `truncations=350`, `nodes_visited=369`, `queue_overflows=0`
+  - `N=1000`：`morphisms=289`, `truncations=790`, `nodes_visited=290`, `queue_overflows=0`
+  - `N=5000`：`morphisms=258`, `truncations=792`, `nodes_visited=259`, `queue_overflows=0`
+  - `N=10000`：`morphisms=703`, `truncations=2319`, `nodes_visited=704`, `queue_overflows=0`
+  - `N=50000`：`morphisms=102`, `truncations=397`, `nodes_visited=103`, `queue_overflows=0`
+- **总工作内存对比（含 `edge_capacity` 槽位与固定 ~512 KB `BFSQueue`）**：
+  - `N=100`：521.4 KB vs 39.1 KB（ratio `13.3480`，`-1234.80%`）
+  - `N=1000`：605.8 KB vs 3906.2 KB（ratio `0.1551`，节省 `84.49%`）
+  - `N=10000`：1449.5 KB vs 390625.0 KB（ratio `0.0037`，节省 `99.63%`）
+  - `N=50000`：5199.5 KB vs 9765625.0 KB（ratio `0.000532`，节省 `99.95%`）
+- **固定图精度扫描（`N=256`，扫描 `p_adic_precision = 2, 4, 6, 8`）**：
+  - 碰撞率（`collisions / morphisms`）严格递减：`0.8571 -> 0.7353 -> 0.5231 -> 0.0000`；同时因高精度放宽截断阈值，访问的 `morphisms` 从 `14` 升至 `105`。
+- **重复性（`N=50000`, 10 次）**：`morphism_mean=102.00`, `morphism_cv=0.000000`, `ops_cv=0.218304`, `overflow_total=0`。
+- **稠密对比状态**：当前 WSL Python 未安装 `numpy`，`verification_report.json` 如实标记 `comparison_status="skipped_numpy_unavailable"`。
 
-仍不成立部分：
-- 尚未形成统一任务层基准优势证明；
-- 尚未完成同预算公平对比闭环；
-- 尚不足以外推为通用能力提升结论。
+### 3.2 修复前历史基线记录（仅供审计对照）
 
----
-
-## 2. 可验证证据（来自现有实现）
-
-`topo_verification.py` 当前覆盖的验证面：
-1. C 引擎正确性（Taylor 衰减、碰撞检测、BFS 传播）；
-2. 规模行为（morphism vs. N²）；
-3. 截断有效性（远场剪枝）；
-4. 碰撞压力相关行为；
-5. 与 dense O(N²) 基线比较；
-6. 内存效率分析。
-
-`verification_report.json` 的关键信号：
-- `overall_pass = true`
-- 大规模 `morphism/N²` 显著低（如 N=10000 时约 `3.022e-05`）
-- 大规模对 dense 有显著加速（N=10000 的 `speedup` 大于 200）
-- 拓扑内存远低于 dense N×N
-- `repeatability.pass = true`
+修复前报告存在 `truncation_events` 被计入 `morphism_count` 的重复计数缺陷（严格满足 `old_morphisms - truncations == new_morphisms`）：
+- `N=500` 稠密对比 `speedup=0.9461`（慢于稠密基线，小规模无加速）；
+- `N=50000`：`morphisms=499`（= `102` 接受 + `397` 截断），`ops_cv=0.2283`；
+- 历史报告中稠密 `N×N` 矩阵向量乘法与单源有界 BFS 的计算语义不等价，因此历史耗时比不可解读为全图注意力加速。
 
 ---
 
-## 3. 披露边界（Reality-First 对齐）
+## 4. 披露边界
 
-### 可以披露
-- 稀疏拓扑传播机制已在工程效率与可解释性上显示积极效果；
-- 提供了可复核脚本与结构化报告。
+### 可以声明
+- 纯 C 拓扑指针引擎已完成边界、内存泄漏、UB 与线程安全加固，并可通过脚本复核各项计数与内存口径。
 
-### 不应披露
-- 已证明通用智能显著提升；
-- 已在标准任务全面优于主流架构；
-- 可直接替代成熟 LLM 训练/推理体系。
+### 不应声明
+- 存在训练收敛证明或通用能力提升证明；
+- 在全图或全对注意力语义下具有可扩展加速；
+- 在所有规模上优于稠密基线（历史基线 `N=500` 为 `0.9461`，当前计入 `BFSQueue` 后 `N=100` 内存为稠密矩阵的 `13.35x`）；
+- 运行时存在自动碰撞驱动的精度增长。
 
 ---
 
-## 4. 最小复核流程（可直接执行）
-
-在仓库根目录执行：
+## 5. 最小复核命令
 
 ```bash
-PYTHONPATH=. python3 h2q_project/topo_engine/topo_verification.py
+# 在 Linux / WSL 中构建、验证并清理（不在仓库内遗留 .o / .so）
+make -C h2q_project/topo_engine clean all
+PYTHONPATH=. python3 h2q_project/topo_engine/topo_verification.py --lib h2q_project/topo_engine/libtopo_engine.so
+make -C h2q_project/topo_engine clean
 ```
-
-建议重点核查：
-- `overall_pass`
-- `scaling[*].ratio`
-- `comparison[*].speedup`
-- `repeatability`
-
----
-
-## 5. 后续补强路线
-
-1. 引入统一任务层基准（推理/生成/检索/控制）；
-2. 固化同预算公平对比（参数、token、硬件、时长）；
-3. 补充失败/退化案例集；
-4. 固化版本化实验协议（seed/切分/统计模板）。
-
----
-
-## 6. 一句话对外模板
-
-> 我们已证明该稀疏化拓扑机制在工程效率与可解释性上有效且可复核，但尚未完成端到端通用能力提升的证据闭环，因此当前定位为积极的机制级展示，而非最终能力结论。
-
----
-
-**文档版本**：main-v1.0  
-**更新时间**：2026-06-18  
-**状态**：已合并本轮相关说明至主仓库根目录 `main.md`

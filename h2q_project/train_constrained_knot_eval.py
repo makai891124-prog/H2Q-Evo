@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Dict, List
 
@@ -40,14 +41,17 @@ def sample_text(model: H2Q_Knot_Kernel, prompt: str, max_new_tokens: int, device
             x = torch.tensor(token_ids[-64:], dtype=torch.long, device=device).unsqueeze(0)
             logits, _ = model(x)
             next_token = int(torch.argmax(logits[0, -1, :]).item())
-            if next_token == 256:
-                break
             token_ids.append(next_token)
     return decode_token_bytes(token_ids)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Constrained H2Q knot retraining and evaluation")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Constrained H2Q knot token-wise byte-level bigram baseline "
+            "(no causal sequence mixing in H2Q_Knot_Kernel)"
+        )
+    )
     parser.add_argument("--steps", type=int, default=1200)
     parser.add_argument("--dim", type=int, default=512)
     parser.add_argument("--depth", type=int, default=10)
@@ -57,8 +61,17 @@ def main() -> None:
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--label-smoothing", type=float, default=0.05)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--artifact-dir", type=str, default="/tmp/h2q_constrained_eval")
+    parser.add_argument(
+        "--artifact-dir",
+        type=str,
+        default=os.path.join(tempfile.gettempdir(), "h2q_constrained_eval"),
+    )
     args = parser.parse_args()
+
+    if args.steps < 1:
+        parser.error("--steps must be >= 1")
+    if args.seq_len < 2:
+        parser.error("--seq-len must be >= 2 for causal next-token prediction")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     artifact_dir = Path(args.artifact_dir)
@@ -98,8 +111,18 @@ def main() -> None:
             batch = next(data_iter)
 
         inputs = batch.to(device)
-        logits, stability_loss = model(inputs)
-        cross_entropy = criterion(logits.reshape(-1, 257), inputs.reshape(-1))
+        if inputs.size(1) < 2:
+            raise ValueError(
+                f"batch sequence length must be >= 2 for next-token shift (got {inputs.size(1)})"
+            )
+        # Causal next-token objective: predict token t+1 from token position t.
+        # Note: H2Q_Knot_Kernel currently applies token-wise quaternion layers
+        # without causal sequence mixing across dim=1, so this evaluates at most
+        # a byte-level bigram mapping.
+        input_tokens = inputs[:, :-1]
+        target_tokens = inputs[:, 1:]
+        logits, stability_loss = model(input_tokens)
+        cross_entropy = criterion(logits.reshape(-1, 257), target_tokens.reshape(-1))
         total_loss = cross_entropy + 0.1 * stability_loss
 
         optimizer.zero_grad()
@@ -141,6 +164,8 @@ def main() -> None:
             "weight_decay": 0.01,
             "use_layer_norm": True,
             "use_spectral_head": True,
+            "training_objective": "causal_next_token_shift (token-wise byte-level bigram baseline)",
+            "sequence_mixing": "none (no causal sequence mixing in H2Q_Knot_Kernel)",
         },
         "corpus_bytes": os.path.getsize(corpus_large),
         "metrics": metrics,

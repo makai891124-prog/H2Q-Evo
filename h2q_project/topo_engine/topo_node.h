@@ -25,7 +25,7 @@ extern "C" {
 
 /* ───── Configuration constants ───── */
 #define TOPO_MAX_EDGES        64
-#define TOPO_MAX_PRECISION    32
+#define TOPO_MAX_PRECISION    31  /* ensures 2^p fits safely in signed/unsigned 32-bit shifts */
 #define TOPO_DEFAULT_PRECISION 4
 
 /* ───── Core node structure ───── */
@@ -76,13 +76,14 @@ typedef struct BenchmarkResult {
     uint64_t num_edges;
     double   build_time_us;
     double   propagate_time_us;
-    uint64_t morphism_count;
-    uint64_t truncation_events;
-    uint64_t collision_events;
+    uint64_t morphism_count;       /* accepted (non-truncated) pointer jumps */
+    uint64_t truncation_events;    /* pruned far-field edge attempts */
+    uint64_t collision_events;     /* semantic collisions detected */
     uint64_t queue_overflow_events;
     uint32_t max_step;
     double   memory_bytes;
     double   ops_per_second;
+    uint64_t nodes_visited;        /* distinct nodes reached by BFS (incl. origin) */
 } BenchmarkResult;
 
 /* ───── Lifecycle ───── */
@@ -116,8 +117,10 @@ void propagate_from_origin(TopoNode *origin, int max_steps,
 
 /**
  * Returns the Taylor-decay weight for a given step:
- *   decay = 1.0 / step_s!
- * Truncation occurs when decay < 1.0 / 2^precision_level.
+ *   decay = 1.0 / step_s!   (returns 0.0 for step_s > 20)
+ *
+ * Note: `precision_level` is unused by this helper; callers apply the
+ * truncation threshold `decay < 1.0 / 2^precision_level` directly.
  */
 double calculate_taylor_decay(int step_s, int precision_level);
 
@@ -126,7 +129,12 @@ double calculate_taylor_decay(int step_s, int precision_level);
 /**
  * On semantic collision, split `collision_node` into two children with
  * higher precision.  Returns pointer to the first child (the second is
- * linked as its first directed edge).
+ * linked as its first directed edge, `directed_edges[0]`).
+ *
+ * Caller owns both returned nodes (`child_a` and `child_a->directed_edges[0]`)
+ * because `topo_node_destroy` is non-recursive.
+ * Returns NULL if `collision_node` is NULL, at or above `TOPO_MAX_PRECISION`,
+ * if precision increment overflows `uint64_t`, or on allocation failure.
  *
  * All incoming edges that previously pointed to `collision_node` must be
  * rebound by the caller.
