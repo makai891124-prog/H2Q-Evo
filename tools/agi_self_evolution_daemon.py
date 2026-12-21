@@ -10,17 +10,38 @@ This daemon runs self-evolution rounds periodically:
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import requests
+
+logger = logging.getLogger(__name__)
+_REPORT_SEQ_LOCK = threading.Lock()
+_REPORT_SEQ = 0
+
+
+def _next_report_stem(report_dir: Path, prefix: str, suffix: str = ".json") -> str:
+    """Return a collision-resistant UTC timestamp + monotonic sequence stem."""
+    global _REPORT_SEQ
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    with _REPORT_SEQ_LOCK:
+        _REPORT_SEQ += 1
+        seq = _REPORT_SEQ
+        stem = f"{prefix}_{ts}_{seq:06d}"
+        while (report_dir / f"{stem}{suffix}").exists():
+            _REPORT_SEQ += 1
+            seq = _REPORT_SEQ
+            stem = f"{prefix}_{ts}_{seq:06d}"
+    return stem
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -72,7 +93,26 @@ def _deepseek_stream_chat(
     temperature: float,
     max_tokens: int,
     timeout: float = 120.0,
+    max_response_chars: int = 32768,
 ) -> Dict[str, Any]:
+    """Call DeepSeek streaming chat endpoint with bounded response buffering.
+
+    Args:
+        api_key: DeepSeek API key.
+        base_url: DeepSeek-compatible API base URL.
+        model: Model identifier.
+        prompt: User prompt text.
+        temperature: Sampling temperature.
+        max_tokens: Maximum generated tokens.
+        timeout: HTTP timeout seconds.
+        max_response_chars: Maximum buffered response chars; 0 disables collection
+            and stops early with `truncated=True` only if non-empty content arrives.
+    """
+    if isinstance(max_response_chars, bool):
+        raise ValueError(f"max_response_chars must be an integer, got {max_response_chars!r}")
+    response_char_limit = max(0, int(max_response_chars))
+    collect_enabled = response_char_limit > 0
+
     url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -93,6 +133,8 @@ def _deepseek_stream_chat(
     }
 
     collected: List[str] = []
+    collected_chars = 0
+    truncated = False
     usage: Dict[str, Any] = {}
     with requests.post(url, headers=headers, json=payload, stream=True, timeout=timeout) as resp:
         resp.raise_for_status()
@@ -109,16 +151,29 @@ def _deepseek_stream_chat(
             except json.JSONDecodeError:
                 continue
 
-            delta = (
-                obj.get("choices", [{}])[0]
-                .get("delta", {})
-                .get("content", "")
-            )
-            if delta:
-                collected.append(delta)
-
             if "usage" in obj and isinstance(obj["usage"], dict):
                 usage = obj["usage"]
+
+            choices = obj.get("choices") or []
+            first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+            delta_obj = first_choice.get("delta")
+            raw_content = delta_obj.get("content") if isinstance(delta_obj, dict) else ""
+            delta = raw_content if isinstance(raw_content, str) else ""
+            if delta:
+                if not collect_enabled:
+                    truncated = True
+                    break
+                remain = response_char_limit - collected_chars
+                if remain <= 0:
+                    truncated = True
+                    break
+                if len(delta) > remain:
+                    collected.append(delta[:remain])
+                    collected_chars += remain
+                    truncated = True
+                    break
+                collected.append(delta)
+                collected_chars += len(delta)
 
     text = "".join(collected).strip()
     prompt_tokens = int(usage.get("prompt_tokens", _estimate_tokens(prompt)))
@@ -132,6 +187,7 @@ def _deepseek_stream_chat(
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "model": model,
+        "truncated": truncated,
     }
 
 
@@ -178,8 +234,25 @@ def _external_assist(
                 prompt=prompt,
                 temperature=assist_cfg["temperature"],
                 max_tokens=assist_cfg["max_tokens"],
+                max_response_chars=assist_cfg.get("max_response_chars", 32768),
             )
+            is_truncated = bool(result.get("truncated", False))
             if not result.get("ok", False):
+                if is_truncated:
+                    logger.warning(
+                        "DeepSeek assist response truncated to empty output (model=%s, max_response_chars=%s)",
+                        assist_cfg["model"],
+                        assist_cfg.get("max_response_chars", 32768),
+                    )
+                    return {
+                        "enabled": True,
+                        "ok": False,
+                        "reason": "assist-response-truncated",
+                        "retry_count": attempt,
+                        "model": assist_cfg["model"],
+                        "total_tokens": int(result.get("total_tokens", 0) or 0),
+                        "truncated": True,
+                    }
                 last_err_reason = "assist-empty-response"
                 if attempt < retries:
                     time.sleep(min(backoff_max, backoff * (2 ** attempt)))
@@ -191,7 +264,14 @@ def _external_assist(
                     "retry_count": attempt,
                     "model": assist_cfg["model"],
                     "total_tokens": int(result.get("total_tokens", 0) or 0),
+                    "truncated": False,
                 }
+            if is_truncated:
+                logger.warning(
+                    "DeepSeek assist response truncated at %s chars (model=%s)",
+                    assist_cfg.get("max_response_chars", 32768),
+                    assist_cfg["model"],
+                )
             break
         except requests.Timeout:
             last_err_reason = "assist-timeout"
@@ -267,6 +347,53 @@ def _safe_json_list(raw: str, limit: int) -> List[str]:
     return cleaned[:limit]
 
 
+def _assist_reason(assist: Dict[str, Any]) -> str:
+    """Normalize assist reason to stable non-empty values for aggregation."""
+    reason = str(assist.get("reason", "")).strip()
+    if assist.get("ok", False):
+        return reason or "ok"
+    return reason or "unknown"
+
+
+def _new_aggregate_stats() -> Dict[str, Any]:
+    """Create an accumulator for exact daemon-lifetime round and assist metrics."""
+    return {
+        "total_rounds": 0,
+        "success_rounds": 0,
+        "failed_rounds": 0,
+        "assist_total_calls": 0,
+        "assist_success_calls": 0,
+        "assist_total_tokens": 0,
+        "assist_truncated_calls": 0,
+        "assist_reasons": {},
+        "any_failed_round": False,
+    }
+
+
+def _update_aggregate_stats(aggregate_stats: Dict[str, Any], round_payload: Dict[str, Any]) -> None:
+    """Fold one completed round into daemon-lifetime aggregate totals."""
+    aggregate_stats["total_rounds"] += 1
+    if round_payload.get("success", False):
+        aggregate_stats["success_rounds"] += 1
+    else:
+        aggregate_stats["failed_rounds"] += 1
+        aggregate_stats["any_failed_round"] = True
+
+    reasons = aggregate_stats["assist_reasons"]
+    for entry in round_payload.get("entries", []):
+        assist = entry.get("runtime", {}).get("assist", {})
+        if not assist.get("enabled", False):
+            continue
+        aggregate_stats["assist_total_calls"] += 1
+        if assist.get("ok", False):
+            aggregate_stats["assist_success_calls"] += 1
+        if assist.get("truncated", False):
+            aggregate_stats["assist_truncated_calls"] += 1
+        aggregate_stats["assist_total_tokens"] += int(assist.get("tokens", 0) or 0)
+        reason = _assist_reason(assist)
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
+
+
 def _synthesize_external_goals(assist_cfg: Dict[str, Any], count: int) -> List[str]:
     if assist_cfg.get("provider", "none") != "deepseek" or count <= 0:
         return []
@@ -287,7 +414,14 @@ def _synthesize_external_goals(assist_cfg: Dict[str, Any], count: int) -> List[s
             prompt=prompt,
             temperature=min(0.8, max(0.1, assist_cfg["temperature"])),
             max_tokens=min(assist_cfg["max_tokens"], 512),
+            max_response_chars=assist_cfg.get("max_response_chars", 32768),
         )
+        if res.get("truncated", False):
+            logger.warning(
+                "External goal synthesis response truncated at %s chars (model=%s)",
+                assist_cfg.get("max_response_chars", 32768),
+                assist_cfg["model"],
+            )
         if not res.get("ok", False):
             return []
         return _safe_json_list(str(res.get("text", "")), limit=count)
@@ -431,7 +565,14 @@ def _docker_consistency_check(
             prompt,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
         except subprocess.TimeoutExpired:
             return {"executed": True, "ok": False, "reason": "docker-timeout", "image": docker_image}
 
@@ -556,6 +697,9 @@ def _load_json(path: Path) -> Dict[str, Any]:
 
 
 def get_trust_payload(profile: str, skip_rsa: bool, max_age_minutes: int, force_refresh: bool, skip_trust_check: bool) -> Tuple[Dict[str, Any], Optional[Path]]:
+    report_dir = ROOT / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+
     if skip_trust_check:
         return {
             "aggregate": {
@@ -570,9 +714,6 @@ def get_trust_payload(profile: str, skip_rsa: bool, max_age_minutes: int, force_
                 "note": "Trust check skipped by configuration.",
             }
         }, None
-
-    report_dir = ROOT / "reports"
-    report_dir.mkdir(parents=True, exist_ok=True)
 
     latest = _latest_center_report(report_dir)
     if latest is not None and not force_refresh:
@@ -640,6 +781,7 @@ def adaptive_infer(base_url: str, prompt: str, max_tokens: int, temperature: flo
             "text": _fallback_text(prompt),
             "status": "Fallback",
             "_route": "local_fallback_template",
+            "is_fallback": True,
             "fueter_curvature": None,
             "spectral_shift_eta": None,
             "_error": "",
@@ -694,12 +836,18 @@ def run_round(
             result = {
                 "_route": "deepseek_assist_fallback",
                 "status": "ExternalAssist",
+                "is_fallback": False,
                 "fueter_curvature": None,
                 "spectral_shift_eta": None,
                 "_error": "",
             }
 
-        ok = _is_effective_text(answer, prompt=prompt)
+        is_fallback = bool(
+            result.get("is_fallback", False)
+            or result.get("_route") == "local_fallback_template"
+            or result.get("status") == "Fallback"
+        )
+        ok = _is_effective_text(answer, prompt=prompt) and not is_fallback
         nonempty += 1 if ok else 0
 
         entries.append(
@@ -707,9 +855,11 @@ def run_round(
                 "prompt": prompt,
                 "assistant": answer,
                 "nonempty": ok,
+                "is_fallback": is_fallback,
                 "runtime": {
                     "route": result.get("_route", "unknown"),
                     "status": result.get("status", "unknown"),
+                    "is_fallback": is_fallback,
                     "fueter_curvature": result.get("fueter_curvature", None),
                     "spectral_shift_eta": result.get("spectral_shift_eta", None),
                     "latency_seconds": latency,
@@ -720,6 +870,7 @@ def run_round(
                         "reason": assist.get("reason", ""),
                         "model": assist.get("model", ""),
                         "tokens": int(assist.get("total_tokens", 0)) if assist.get("enabled", False) else 0,
+                        "truncated": bool(assist.get("truncated", False)),
                     },
                 },
             }
@@ -777,7 +928,10 @@ def _adapt_inference_params(
 
 
 def write_round_report(round_payload: Dict[str, Any], trust_summary: Dict[str, Any], trust_report: Optional[Path]) -> Path:
-    out = ROOT / "reports" / f"agi_self_evolution_round_{int(time.time())}.json"
+    report_dir = ROOT / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    stem = _next_report_stem(report_dir, "agi_self_evolution_round", suffix=".json")
+    out = report_dir / f"{stem}.json"
     payload = {
         "meta": {
             "created_at_utc": now_utc(),
@@ -790,29 +944,42 @@ def write_round_report(round_payload: Dict[str, Any], trust_summary: Dict[str, A
     return out
 
 
-def write_daily_report(all_rounds: Sequence[Dict[str, Any]], trust_summary: Dict[str, Any], trust_report: Optional[Path], alert_files: List[Path]) -> Tuple[Path, Path]:
-    ts = int(time.time())
-    out_json = ROOT / "reports" / f"agi_self_evolution_daily_{ts}.json"
-    out_md = ROOT / "reports" / f"AGI自我进化日报_{ts}.md"
+def write_daily_report(
+    all_rounds: Sequence[Dict[str, Any]],
+    trust_summary: Dict[str, Any],
+    trust_report: Optional[Path],
+    alert_files: Sequence[Path],
+    aggregate: Optional[Dict[str, Any]] = None,
+    dropped_alerts: int = 0,
+) -> Tuple[Path, Path]:
+    report_dir = ROOT / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    daily_stem = _next_report_stem(report_dir, "agi_self_evolution_daily", suffix=".json")
+    ts_seq = daily_stem[len("agi_self_evolution_daily_") :]
+    out_json = report_dir / f"{daily_stem}.json"
+    out_md = report_dir / f"AGI自我进化日报_{ts_seq}.md"
 
-    success_rounds = sum(1 for r in all_rounds if r.get("success", False))
-    failed_rounds = len(all_rounds) - success_rounds
-
-    assist_total_calls = 0
-    assist_success_calls = 0
-    assist_total_tokens = 0
-    assist_reasons: Dict[str, int] = {}
-    for r in all_rounds:
-        for e in r.get("entries", []):
-            assist = e.get("runtime", {}).get("assist", {})
-            if not assist.get("enabled", False):
-                continue
-            assist_total_calls += 1
-            if assist.get("ok", False):
-                assist_success_calls += 1
-            assist_total_tokens += int(assist.get("tokens", 0) or 0)
-            reason = str(assist.get("reason", "") or "ok" if assist.get("ok", False) else assist.get("reason", "unknown"))
-            assist_reasons[reason] = assist_reasons.get(reason, 0) + 1
+    if aggregate is None:
+        computed = _new_aggregate_stats()
+        for r in all_rounds:
+            _update_aggregate_stats(computed, r)
+        total_rounds = computed["total_rounds"]
+        success_rounds = computed["success_rounds"]
+        failed_rounds = computed["failed_rounds"]
+        assist_total_calls = computed["assist_total_calls"]
+        assist_success_calls = computed["assist_success_calls"]
+        assist_total_tokens = computed["assist_total_tokens"]
+        assist_truncated_calls = computed["assist_truncated_calls"]
+        assist_reasons = computed["assist_reasons"]
+    else:
+        total_rounds = int(aggregate.get("total_rounds", len(all_rounds)))
+        success_rounds = int(aggregate.get("success_rounds", 0))
+        failed_rounds = int(aggregate.get("failed_rounds", max(0, total_rounds - success_rounds)))
+        assist_total_calls = int(aggregate.get("assist_total_calls", 0))
+        assist_success_calls = int(aggregate.get("assist_success_calls", 0))
+        assist_total_tokens = int(aggregate.get("assist_total_tokens", 0))
+        assist_truncated_calls = int(aggregate.get("assist_truncated_calls", 0))
+        assist_reasons = dict(aggregate.get("assist_reasons", {}))
 
     assist_success_rate = (
         float(assist_success_calls) / float(assist_total_calls)
@@ -822,9 +989,12 @@ def write_daily_report(all_rounds: Sequence[Dict[str, Any]], trust_summary: Dict
 
     payload_meta = {
         "created_at_utc": now_utc(),
-        "round_count": len(all_rounds),
+        "round_count": total_rounds,
         "success_rounds": success_rounds,
         "failed_rounds": failed_rounds,
+        "retained_rounds_in_memory": len(all_rounds),
+        "retained_alerts_in_memory": len(alert_files),
+        "dropped_alerts": int(dropped_alerts),
         "trust_report": str(trust_report) if trust_report else "",
     }
     payload_assist_summary = {
@@ -832,6 +1002,7 @@ def write_daily_report(all_rounds: Sequence[Dict[str, Any]], trust_summary: Dict
         "success_calls": assist_success_calls,
         "success_rate": assist_success_rate,
         "total_tokens": assist_total_tokens,
+        "truncated_calls": assist_truncated_calls,
         "reasons": assist_reasons,
     }
     with StreamingJSONWriter(out_json, mode="w") as writer:
@@ -841,23 +1012,31 @@ def write_daily_report(all_rounds: Sequence[Dict[str, Any]], trust_summary: Dict
         writer.write_iterable_array("rounds", all_rounds)
         writer.write_key_value("alerts", [str(p) for p in alert_files])
 
+    if total_rounds > len(all_rounds):
+        round_summary_heading = (
+            f"## Round Summary (recent retained window: {len(all_rounds)} of {total_rounds} rounds)"
+        )
+    else:
+        round_summary_heading = "## Round Summary"
+
     lines = [
         "# AGI Local Self-Evolution Daily Report",
         "",
         f"- Created at (UTC): `{payload_meta['created_at_utc']}`",
         f"- Trust score: `{trust_summary.get('trust_score', 0.0):.4f}`",
         f"- Trusted ready: `{trust_summary.get('trusted_ready', False)}`",
-        f"- Rounds: `{len(all_rounds)}` | Success: `{success_rounds}` | Failed: `{failed_rounds}`",
+        f"- Rounds: `{total_rounds}` | Success: `{success_rounds}` | Failed: `{failed_rounds}`",
         (
             "- Assist: "
             f"enabled=`{assist_total_calls}` "
             f"success=`{assist_success_calls}` "
             f"success_rate=`{assist_success_rate:.2%}` "
-            f"tokens=`{assist_total_tokens}`"
+            f"tokens=`{assist_total_tokens}` "
+            f"truncated=`{assist_truncated_calls}`"
         ),
         f"- Trust report: `{payload_meta['trust_report']}`",
         "",
-        "## Round Summary",
+        round_summary_heading,
         "",
         "| Round | Success | Non-empty Replies |",
         "|---|---|---:|",
@@ -875,8 +1054,10 @@ def write_daily_report(all_rounds: Sequence[Dict[str, Any]], trust_summary: Dict
             entry = latest["entries"][idx] if idx < len(latest["entries"]) else {}
             lines.append(f"- {track}: route=`{entry.get('runtime', {}).get('route', 'n/a')}` success=`{entry.get('nonempty', False)}`")
 
-    if alert_files:
+    if alert_files or dropped_alerts > 0:
         lines.extend(["", "## Alerts", ""])
+        if dropped_alerts > 0:
+            lines.append(f"- Dropped older alerts from retained window: `{int(dropped_alerts)}`")
         for p in alert_files:
             lines.append(f"- `{p}`")
 
@@ -894,7 +1075,10 @@ def write_alert(round_payload: Dict[str, Any]) -> Optional[Path]:
         return None
 
     failed = [e for e in round_payload.get("entries", []) if not e.get("nonempty", False)]
-    out = ROOT / "reports" / f"agi_self_evolution_alert_{int(time.time())}.json"
+    report_dir = ROOT / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    stem = _next_report_stem(report_dir, "agi_self_evolution_alert", suffix=".json")
+    out = report_dir / f"{stem}.json"
     out.write_text(
         json.dumps(
             {
@@ -950,6 +1134,7 @@ def main() -> None:
     parser.add_argument("--assist-retries", type=int, default=2)
     parser.add_argument("--assist-retry-backoff-seconds", type=float, default=1.5)
     parser.add_argument("--assist-retry-backoff-max-seconds", type=float, default=8.0)
+    parser.add_argument("--assist-max-response-chars", type=int, default=32768)
     parser.add_argument("--no-assist-fallback", dest="assist_fallback", action="store_false")
 
     parser.add_argument("--enable-docker-consistency-check", action="store_true")
@@ -957,6 +1142,7 @@ def main() -> None:
     parser.add_argument("--docker-image", default=os.getenv("DOCKER_IMAGE", "h2q-sandbox"))
     parser.add_argument("--docker-min-overlap", type=float, default=0.05)
     parser.add_argument("--max-rounds-memory", type=int, default=50, help="max rounds kept in memory before archiving")
+    parser.add_argument("--max-alerts-memory", type=int, default=256, help="max alert file paths kept in memory")
     parser.add_argument("--memory-warn-mb", type=float, default=500.0, help="warn threshold for memory watchdog")
     parser.add_argument("--memory-critical-mb", type=float, default=1000.0, help="critical threshold for memory watchdog")
     parser.set_defaults(assist_fallback=True)
@@ -979,6 +1165,7 @@ def main() -> None:
         "retries": max(0, args.assist_retries),
         "retry_backoff_seconds": max(0.0, args.assist_retry_backoff_seconds),
         "retry_backoff_max_seconds": max(0.0, args.assist_retry_backoff_max_seconds),
+        "max_response_chars": max(0, args.assist_max_response_chars),
     }
     traffic_state: Dict[str, Any] = {
         "calls_total": 0,
@@ -987,7 +1174,7 @@ def main() -> None:
         "tokens_this_round": 0,
     }
 
-    external_goals = _synthesize_external_goals(assist_cfg=assist_cfg, count=max(0, args.external_goal_limit))
+    external_goals: List[str] = []
     current_temperature = max(0.0, min(1.0, args.temperature))
     current_max_tokens = max(1, args.max_tokens)
     current_goal_mode = str(args.goal_mode)
@@ -1008,12 +1195,18 @@ def main() -> None:
         max_size=max(1, args.max_rounds_memory),
         archive_dir=ROOT / "reports" / "archived_rounds",
     )
+    alerts_buffer = SlidingWindowBuffer(
+        max_size=max(1, args.max_alerts_memory),
+        archive_dir=None,
+    )
+    warn_mb = max(1.0, args.memory_warn_mb)
+    critical_mb = max(warn_mb + 1.0, args.memory_critical_mb)
     memory_watchdog = MemoryWatchdog(
-        warn_mb=max(1.0, args.memory_warn_mb),
-        critical_mb=max(args.memory_warn_mb + 1.0, args.memory_critical_mb),
+        warn_mb=warn_mb,
+        critical_mb=critical_mb,
     )
     any_failed_round = False
-    alert_files: List[Path] = []
+    aggregate_stats = _new_aggregate_stats()
 
     try:
         if not _wait_server_ready(base_url, timeout_sec=3.0):
@@ -1023,113 +1216,124 @@ def main() -> None:
             if not _wait_server_ready(base_url, timeout_sec=60.0):
                 raise SystemExit("Failed to start local AGI server")
 
-        round_id = 0
-        while True:
-            round_id += 1
+        try:
+            round_id = 0
+            while True:
+                round_id += 1
 
-            refresh_every = max(0, args.external_goal_refresh_rounds)
-            if refresh_every > 0 and (round_id == 1 or (round_id - 1) % refresh_every == 0):
-                external_goals = _synthesize_external_goals(
-                    assist_cfg=assist_cfg,
-                    count=max(0, args.external_goal_limit),
-                )
-
-            round_payload = run_round(
-                base_url=base_url,
-                round_id=round_id,
-                max_tokens=current_max_tokens,
-                temperature=current_temperature,
-                assist_cfg=assist_cfg,
-                traffic_state=traffic_state,
-                goal_mode=current_goal_mode,
-                external_goals=external_goals,
-                external_goal_limit=max(0, args.external_goal_limit),
-                min_overall_success_ratio=max(0.5, min(1.0, args.min_overall_success_ratio)),
-                min_core_success_ratio=max(0.5, min(1.0, args.min_core_success_ratio)),
-            )
-
-            next_temp, next_tokens, control = _adapt_inference_params(
-                round_payload=round_payload,
-                temperature=current_temperature,
-                max_tokens=current_max_tokens,
-            )
-            round_payload["control"] = control
-
-            failure_analysis = round_payload.get("failure_analysis", {})
-            round_success = bool(round_payload.get("success", False))
-            if round_success:
-                consecutive_success_rounds += 1
-                consecutive_fail_rounds = 0
-            else:
-                consecutive_fail_rounds += 1
-                consecutive_success_rounds = 0
-
-            self_adjustments: Dict[str, Any] = {
-                "prev_goal_mode": current_goal_mode,
-                "prev_assist_max_calls": assist_cfg["max_calls_per_round"],
-                "consecutive_fail_rounds": consecutive_fail_rounds,
-                "consecutive_success_rounds": consecutive_success_rounds,
-            }
-
-            budget_blocked = int(failure_analysis.get("assist_reason_counts", {}).get("round-call-budget-exceeded", 0))
-            if budget_blocked > 0:
-                assist_cfg["max_calls_per_round"] = min(
-                    max(1, args.assist_max_calls_cap),
-                    assist_cfg["max_calls_per_round"] + 1,
-                )
-
-            if consecutive_fail_rounds >= 2 and current_goal_mode == "extended":
-                current_goal_mode = "basic"
-            elif (
-                consecutive_success_rounds >= 2
-                and current_goal_mode == "basic"
-                and round_id >= max(0, args.basic_lock_rounds)
-            ):
-                current_goal_mode = "extended"
-
-            if args.enable_docker_consistency_check and max(1, args.docker_check_interval_rounds) > 0:
-                if round_id % max(1, args.docker_check_interval_rounds) == 0:
-                    round_payload["docker_consistency"] = _docker_consistency_check(
-                        base_url=base_url,
-                        prompt=EVOLUTION_PROMPTS[0],
-                        max_tokens=min(160, current_max_tokens),
-                        temperature=min(0.8, current_temperature),
-                        docker_image=args.docker_image,
-                        min_overlap=max(0.0, min(1.0, args.docker_min_overlap)),
+                refresh_every = max(0, args.external_goal_refresh_rounds)
+                if round_id == 1 or (refresh_every > 0 and (round_id - 1) % refresh_every == 0):
+                    external_goals = _synthesize_external_goals(
+                        assist_cfg=assist_cfg,
+                        count=max(0, args.external_goal_limit),
                     )
 
-            self_adjustments["next_goal_mode"] = current_goal_mode
-            self_adjustments["next_assist_max_calls"] = assist_cfg["max_calls_per_round"]
-            round_payload["self_evolution_adjustments"] = self_adjustments
-            current_temperature = next_temp
-            current_max_tokens = next_tokens
-            rounds_buffer.append(round_payload)
-            if not round_success:
-                any_failed_round = True
-
-            round_path = write_round_report(round_payload, trust_summary, trust_path)
-            print(f"Round {round_id} report: {round_path}")
-
-            alert = write_alert(round_payload)
-            if alert is not None:
-                alert_files.append(alert)
-                print(f"Round {round_id} alert: {alert}")
-
-            memory_status = memory_watchdog.check_and_warn()
-            if memory_status.get("status") == "critical":
-                raise SystemExit(
-                    f"Memory usage exceeded critical threshold: {memory_status.get('memory_mb', 0):.1f} MB"
+                round_payload = run_round(
+                    base_url=base_url,
+                    round_id=round_id,
+                    max_tokens=current_max_tokens,
+                    temperature=current_temperature,
+                    assist_cfg=assist_cfg,
+                    traffic_state=traffic_state,
+                    goal_mode=current_goal_mode,
+                    external_goals=external_goals,
+                    external_goal_limit=max(0, args.external_goal_limit),
+                    min_overall_success_ratio=max(0.5, min(1.0, args.min_overall_success_ratio)),
+                    min_core_success_ratio=max(0.5, min(1.0, args.min_core_success_ratio)),
                 )
 
-            if args.rounds > 0 and round_id >= args.rounds:
-                break
+                next_temp, next_tokens, control = _adapt_inference_params(
+                    round_payload=round_payload,
+                    temperature=current_temperature,
+                    max_tokens=current_max_tokens,
+                )
+                round_payload["control"] = control
 
-            time.sleep(max(1.0, args.interval_minutes * 60.0))
+                failure_analysis = round_payload.get("failure_analysis", {})
+                round_success = bool(round_payload.get("success", False))
+                if round_success:
+                    consecutive_success_rounds += 1
+                    consecutive_fail_rounds = 0
+                else:
+                    consecutive_fail_rounds += 1
+                    consecutive_success_rounds = 0
 
-        all_rounds = rounds_buffer.get_all()
-        daily_json, daily_md = write_daily_report(all_rounds, trust_summary, trust_path, alert_files)
-        print(f"Daily report JSON: {daily_json}")
-        print(f"Daily report MD: {daily_md}")
+                self_adjustments: Dict[str, Any] = {
+                    "prev_goal_mode": current_goal_mode,
+                    "prev_assist_max_calls": assist_cfg["max_calls_per_round"],
+                    "consecutive_fail_rounds": consecutive_fail_rounds,
+                    "consecutive_success_rounds": consecutive_success_rounds,
+                }
+
+                budget_blocked = int(failure_analysis.get("assist_reason_counts", {}).get("round-call-budget-exceeded", 0))
+                if budget_blocked > 0:
+                    assist_cfg["max_calls_per_round"] = min(
+                        max(1, args.assist_max_calls_cap),
+                        assist_cfg["max_calls_per_round"] + 1,
+                    )
+
+                if consecutive_fail_rounds >= 2 and current_goal_mode == "extended":
+                    current_goal_mode = "basic"
+                elif (
+                    consecutive_success_rounds >= 2
+                    and current_goal_mode == "basic"
+                    and round_id >= max(0, args.basic_lock_rounds)
+                ):
+                    current_goal_mode = "extended"
+
+                if args.enable_docker_consistency_check and max(1, args.docker_check_interval_rounds) > 0:
+                    if round_id % max(1, args.docker_check_interval_rounds) == 0:
+                        round_payload["docker_consistency"] = _docker_consistency_check(
+                            base_url=base_url,
+                            prompt=EVOLUTION_PROMPTS[0],
+                            max_tokens=min(160, current_max_tokens),
+                            temperature=min(0.8, current_temperature),
+                            docker_image=args.docker_image,
+                            min_overlap=max(0.0, min(1.0, args.docker_min_overlap)),
+                        )
+
+                self_adjustments["next_goal_mode"] = current_goal_mode
+                self_adjustments["next_assist_max_calls"] = assist_cfg["max_calls_per_round"]
+                round_payload["self_evolution_adjustments"] = self_adjustments
+                current_temperature = next_temp
+                current_max_tokens = next_tokens
+                rounds_buffer.append(round_payload)
+                _update_aggregate_stats(aggregate_stats, round_payload)
+                if not round_success:
+                    any_failed_round = True
+
+                round_path = write_round_report(round_payload, trust_summary, trust_path)
+                print(f"Round {round_id} report: {round_path}")
+
+                alert = write_alert(round_payload)
+                if alert is not None:
+                    alerts_buffer.append({"path": str(alert)})
+                    print(f"Round {round_id} alert: {alert}")
+
+                memory_status = memory_watchdog.check_and_warn()
+                if memory_status.get("status") == "critical":
+                    raise SystemExit(
+                        f"Memory usage exceeded critical threshold: {memory_status.get('memory_mb', 0):.1f} MB"
+                    )
+
+                if args.rounds > 0 and round_id >= args.rounds:
+                    break
+
+                time.sleep(max(1.0, args.interval_minutes * 60.0))
+        finally:
+            all_rounds = rounds_buffer.get_all()
+            alert_stats = alerts_buffer.get_stats()
+            alert_files = [Path(item["path"]) for item in alerts_buffer.get_all()]
+            daily_json, daily_md = write_daily_report(
+                all_rounds,
+                trust_summary,
+                trust_path,
+                alert_files,
+                aggregate=aggregate_stats,
+                dropped_alerts=alert_stats["dropped_count"],
+            )
+            print(f"Daily report JSON: {daily_json}")
+            print(f"Daily report MD: {daily_md}")
 
         if args.fail_on_empty and any_failed_round:
             raise SystemExit("Self-evolution daemon detected empty/invalid responses")

@@ -20,7 +20,13 @@ from google import genai
 from google.genai import types
 import docker
 import aiofiles
-from tools.memory_manager import MetricsRotator, LogBufferFlusher
+from tools.memory_manager import (
+    LogBufferFlusher,
+    MetricsRotator,
+    _atomic_write_json,
+    safe_env_float,
+    safe_env_int,
+)
 
 try:
     from h2q_project.fractal_memory import FractalMemory
@@ -49,12 +55,18 @@ try:
 except ImportError:
     pass
 
-logging.basicConfig(
-    level=getattr(logging, os.getenv("LOG_LEVEL", "INFO")),
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler("evolution.log"), logging.StreamHandler()]
-)
 logger = logging.getLogger("H2Q-Evo")
+
+
+def _configure_logging() -> None:
+    """Configure root logging handlers on runtime startup (not at import time)."""
+    if logging.root.handlers:
+        return
+    logging.basicConfig(
+        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[logging.FileHandler("evolution.log"), logging.StreamHandler()],
+    )
 
 class Config:
     API_KEY = os.getenv("GEMINI_API_KEY")
@@ -66,10 +78,10 @@ class Config:
     DOCKER_MEM_LIMIT = "8g"
     MAX_RETRIES = 3
     INFERENCE_MODE = os.getenv("INFERENCE_MODE", "api").lower()
-    MAX_METRICS_MEMORY = int(os.getenv("MAX_METRICS_MEMORY", "1000"))
-    MAX_STATE_METRICS = int(os.getenv("MAX_STATE_METRICS", "100"))
-    LOG_FLUSH_INTERVAL = float(os.getenv("LOG_FLUSH_INTERVAL", "5.0"))
-    DOCKER_STOP_TIMEOUT = float(os.getenv("DOCKER_STOP_TIMEOUT", "20"))
+    MAX_METRICS_MEMORY = safe_env_int("MAX_METRICS_MEMORY", 1000, min_value=1)
+    MAX_STATE_METRICS = safe_env_int("MAX_STATE_METRICS", 100, min_value=1)
+    LOG_FLUSH_INTERVAL = safe_env_float("LOG_FLUSH_INTERVAL", 5.0, min_value=0.001)
+    DOCKER_STOP_TIMEOUT = safe_env_float("DOCKER_STOP_TIMEOUT", 20.0, min_value=0.1)
 
 class CodeValidator:
     @staticmethod
@@ -108,13 +120,32 @@ class H2QNexus:
             checkpoint_size=max(1, Config.MAX_STATE_METRICS),
             checkpoint_dir=Path("reports"),
         )
-        existing_metrics = self.state.get("das_metrics", [])
-        if not isinstance(existing_metrics, list):
+        raw_existing_metrics = self.state.get("das_metrics", [])
+        was_invalid_metrics = not isinstance(raw_existing_metrics, list)
+        if was_invalid_metrics:
             logger.warning("Invalid das_metrics format in state file; resetting to bounded empty list.")
-            existing_metrics = []
+            existing_metrics: List[Dict[str, Any]] = []
+        else:
+            existing_metrics = raw_existing_metrics
+        max_state_metrics = max(1, Config.MAX_STATE_METRICS)
+        dropped_metrics = existing_metrics[:-max_state_metrics] if len(existing_metrics) > max_state_metrics else []
+        trimmed_metrics = existing_metrics[-max_state_metrics:]
+        archived_ok = True
+        if dropped_metrics:
+            checkpoint_path = self.metrics_rotator.checkpoint_records(
+                dropped_metrics,
+                prefix="metrics_checkpoint",
+            )
+            if checkpoint_path is None:
+                archived_ok = False
+                logger.error(
+                    "Failed to archive %d startup-trimmed das_metrics records; leaving %s untouched.",
+                    len(dropped_metrics),
+                    Config.STATE_FILE,
+                )
         self.metrics_rotator.load_existing(existing_metrics)
-        self.state["das_metrics"] = self.metrics_rotator.get_tail_records(Config.MAX_STATE_METRICS)
-        if self.state["das_metrics"] != existing_metrics:
+        self.state["das_metrics"] = trimmed_metrics
+        if (was_invalid_metrics or trimmed_metrics != existing_metrics) and archived_ok:
             self._save_json(Config.STATE_FILE, self.state)
         self.log_flusher = LogBufferFlusher(flush_interval=Config.LOG_FLUSH_INTERVAL)
         # 确保可以导入 h2q_project 下的统一数学架构
@@ -304,22 +335,29 @@ class H2QNexus:
             logger.info("🐳 Docker not available, falling back to API inference...")
             return await self.api_inference(prompt)
         logger.info("🧠 Using LOCAL H2Q BRAIN for inference...")
-        # 直接调用 brain.py，它会加载最新权重并训练一步
-        cmd = (
-            f"docker run --rm "
-            f"-v {Config.PROJECT_ROOT}:/app/h2q_project "
-            f"-w /app/h2q_project {Config.DOCKER_IMAGE} "
-            f"python3 h2q/core/brain.py --prompt \"{prompt}\""
-        )
-        process = await asyncio.create_subprocess_shell(
-            cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        # 直接调用 brain.py，它会加载最新权重并训练一步；使用 exec 避免 shell 注入
+        process = await asyncio.create_subprocess_exec(
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{Config.PROJECT_ROOT}:/app/h2q_project",
+            "-w",
+            "/app/h2q_project",
+            Config.DOCKER_IMAGE,
+            "python3",
+            "h2q/core/brain.py",
+            "--prompt",
+            prompt,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await process.communicate()
         if process.returncode == 0:
-            return stdout.decode()
-        else:
-            logger.error(f"❌ Local inference failed:\n{stderr.decode()}")
-            raise Exception(f"Local inference failed: {stderr.decode()}")
+            return stdout.decode(errors="replace")
+        err_text = stderr.decode(errors="replace")
+        logger.error(f"❌ Local inference failed:\n{err_text}")
+        raise Exception(f"Local inference failed: {err_text}")
 
     async def api_inference(self, prompt: str) -> str:
         """API推理：优先使用DeepSeek本地推理，节省费用"""
@@ -379,14 +417,24 @@ class H2QNexus:
         life_log_tasks: List[asyncio.Task] = []
         if Config.INFERENCE_MODE == 'local':
             logger.info("🚀 Starting independent Life Cycle process...")
-            # 【核心修复】调用 heartbeat.py 脚本，而不是复杂的单行命令
-            cmd = (
-                f"docker run --rm --name h2q_life_cycle "
-                f"-v {Config.PROJECT_ROOT}:/app/h2q_project "
-                f"-w /app/h2q_project {Config.DOCKER_IMAGE} "
-                f"python3 -u tools/heartbeat.py" # -u 确保日志不缓存
+            # 【核心修复】调用 heartbeat.py 脚本，使用 exec 避免 shell 解析风险
+            life_process = await asyncio.create_subprocess_exec(
+                "docker",
+                "run",
+                "--rm",
+                "--name",
+                "h2q_life_cycle",
+                "-v",
+                f"{Config.PROJECT_ROOT}:/app/h2q_project",
+                "-w",
+                "/app/h2q_project",
+                Config.DOCKER_IMAGE,
+                "python3",
+                "-u",
+                "tools/heartbeat.py",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-            life_process = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             life_log_tasks.append(asyncio.create_task(self._stream_logs(life_process.stdout, "[LifeCycle]")))
             life_log_tasks.append(asyncio.create_task(self._stream_logs(life_process.stderr, "[LifeCycle ERR]")))
             
@@ -423,27 +471,52 @@ class H2QNexus:
                 except Exception as e:
                     logger.warning(f"Mathematical evolution step failed: {e}")
         finally:
-            for task in life_log_tasks:
-                task.cancel()
-            if life_log_tasks:
-                await asyncio.gather(*life_log_tasks, return_exceptions=True)
             if life_process:
                 logger.info("🛑 Shutting down Life Cycle process...")
+                stop_process = None
                 try:
-                    # 使用 docker stop 命令优雅地停止容器
-                    stop_process = await asyncio.create_subprocess_shell(f"docker stop h2q_life_cycle")
-                    await stop_process.wait()
+                    # 使用 docker stop 命令优雅地停止容器，保留关闭阶段的日志输出
+                    stop_process = await asyncio.create_subprocess_exec("docker", "stop", "h2q_life_cycle")
+                    await asyncio.wait_for(stop_process.wait(), timeout=30.0)
                     await asyncio.wait_for(life_process.wait(), timeout=Config.DOCKER_STOP_TIMEOUT)
                 except asyncio.TimeoutError:
                     logger.warning("Life Cycle process did not stop in time, terminating forcefully.")
-                    life_process.terminate()
-                    try:
-                        await asyncio.wait_for(life_process.wait(), timeout=5)
-                    except asyncio.TimeoutError:
-                        life_process.kill()
-                        await life_process.wait()
+                    if stop_process is not None and stop_process.returncode is None:
+                        try:
+                            stop_process.kill()
+                            await asyncio.wait_for(stop_process.wait(), timeout=5.0)
+                        except Exception as kill_exc:
+                            logger.warning(f"Failed to kill docker stop helper: {kill_exc}")
+                    await self._terminate_process(life_process)
                 except Exception as e:
                     logger.error(f"Failed to stop container: {e}")
+                    if stop_process is not None and stop_process.returncode is None:
+                        try:
+                            stop_process.kill()
+                            await asyncio.wait_for(stop_process.wait(), timeout=5.0)
+                        except Exception as kill_exc:
+                            logger.warning(f"Failed to kill docker stop helper: {kill_exc}")
+                    await self._terminate_process(life_process)
+            if life_log_tasks:
+                _, pending = await asyncio.wait(life_log_tasks, timeout=2.0)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*life_log_tasks, return_exceptions=True)
+
+    async def _terminate_process(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+        except ProcessLookupError:
+            pass
 
     async def _stream_logs(self, stream: Optional[asyncio.StreamReader], prefix: str):
         if stream is None:
@@ -452,7 +525,7 @@ class H2QNexus:
             line = await stream.readline()
             if not line:
                 break
-            logger.info(f"{prefix} {line.decode().strip()}")
+            logger.info(f"{prefix} {line.decode(errors='replace').strip()}")
             self.log_flusher.maybe_flush()
         self.log_flusher.flush()
 
@@ -467,7 +540,7 @@ class H2QNexus:
         return default
 
     def _save_json(self, path, data):
-        with open(path, 'w', encoding='utf-8') as f: json.dump(data, f, indent=2, ensure_ascii=False)
+        _atomic_write_json(Path(path), data)
 
     def _ensure_env(self):
         if not self.docker_available:
@@ -476,8 +549,8 @@ class H2QNexus:
         try:
             self.docker_client.images.get(Config.DOCKER_IMAGE)
             logger.info(f"Docker image {Config.DOCKER_IMAGE} found")
-        except:
-            logger.info(f"Building Docker image {Config.DOCKER_IMAGE}...")
+        except Exception as e:
+            logger.info(f"Docker image {Config.DOCKER_IMAGE} not found ({e}); building...")
             self.docker_client.api.build(path=".", tag=Config.DOCKER_IMAGE, rm=True)
             logger.info(f"Docker image {Config.DOCKER_IMAGE} built successfully")
 
@@ -542,6 +615,19 @@ class H2QNexus:
         """
         if not self.das_agi_system:
             return {"error": "DAS AGI系统不可用"}
+        return self.das_agi_system.get_system_status()
+
+    def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
+        try:
+            match = re.search(r'```json\s*([\s\S]*?)\s*```', text)
+            raw = match.group(1) if match else text
+            start, end = raw.find('{'), raw.rfind('}') + 1
+            if start != -1 and end != -1 and end > start:
+                res = json.loads(raw[start:end])
+                return res[0] if isinstance(res, list) else res
+        except Exception:
+            return None
+        return None
 
 
 def process(prompt: str) -> Dict[str, Any]:
@@ -553,25 +639,17 @@ def process(prompt: str) -> Dict[str, Any]:
     """
     nexus = H2QNexus()
     try:
-        return asyncio.run(nexus.run_das_cycle(prompt))
+        asyncio.get_running_loop()
     except RuntimeError:
-        # If already inside an event loop, fallback to creating a new task
-        loop = asyncio.get_event_loop()
-        return loop.run_until_complete(nexus.run_das_cycle(prompt))
+        return asyncio.run(nexus.run_das_cycle(prompt))
 
-        return self.das_agi_system.get_system_status()
+    import concurrent.futures
 
-    def _extract_json(self, text):
-        try:
-            match = re.search(r'```json\s*([\s\S]*?)\s*```', text)
-            raw = match.group(1) if match else text
-            start, end = raw.find('{'), raw.rfind('}') + 1
-            if start != -1 and end != -1:
-                res = json.loads(raw[start:end])
-                return res[0] if isinstance(res, list) else res
-        except: pass
-        return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, nexus.run_das_cycle(prompt)).result()
+
 
 if __name__ == "__main__":
+    _configure_logging()
     nexus = H2QNexus()
     asyncio.run(nexus.run())
