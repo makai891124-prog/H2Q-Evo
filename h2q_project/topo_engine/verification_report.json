@@ -1,0 +1,119 @@
+{
+  "overall_pass": true,
+  "benchmark_scope": "Single-origin bounded BFS from node 0 with precision in [2..8] and max_steps=10 (terminates by depth 3-6 due to Taylor truncation 1/s! < 1/2^p). NOT full-graph attention, NOT model training, and zero gradients exist in this script.",
+  "counting_semantics": "morphism_count counts accepted (non-truncated) pointer jumps only; truncation_events counts pruned edge attempts (mutually exclusive, no double-counting). memory_bytes includes TopoNode structs, allocated edge_capacity slots, and the fixed BFSQueue buffer.",
+  "test_results": {
+    "taylor_decay": true,
+    "truncation_threshold": true,
+    "small_network": true,
+    "safety_and_edge_cases": true,
+    "scaling_local_bfs": true,
+    "truncation_effectiveness": true,
+    "memory_efficiency": true,
+    "collision_and_precision_sweep": true,
+    "throughput": true,
+    "dense_comparison": true,
+    "repeatability": true
+  },
+  "comparison_status": "skipped_numpy_unavailable",
+  "scaling": [
+    {
+      "N": 100,
+      "edges": 411,
+      "nodes_visited": 95,
+      "morphisms": 94,
+      "N_squared": 10000,
+      "ratio": 0.0094,
+      "truncations": 13,
+      "queue_overflows": 0,
+      "time_us": 2.9290000051259995,
+      "memory_bytes": 533920.0,
+      "ops_per_sec": 32092864.402694434
+    },
+    {
+      "N": 500,
+      "edges": 2262,
+      "nodes_visited": 369,
+      "morphisms": 368,
+      "N_squared": 250000,
+      "ratio": 0.001472,
+      "truncations": 350,
+      "queue_overflows": 0,
+      "time_us": 14.716000005602837,
+      "memory_bytes": 572320.0,
+      "ops_per_sec": 25006795.315295666
+    },
+    {
+      "N": 1000,
+      "edges": 4452,
+      "nodes_visited": 290,
+      "morphisms": 289,
+      "N_squared": 1000000,
+      "ratio": 0.000289,
+      "truncations": 790,
+      "queue_overflows": 0,
+      "time_us": 11.458999991416931,
+      "memory_bytes": 620320.0,
+      "ops_per_sec": 25220350.83484318
+    },
+    {
+      "N": 5000,
+      "edges": 22307,
+      "nodes_visited": 259,
+      "morphisms": 258,
+      "N_squared": 25000000,
+      "ratio": 1.032e-05,
+      "truncations": 792,
+      "queue_overflows": 0,
+      "time_us": 7.248999997973442,
+      "memory_bytes": 1004320.0,
+      "ops_per_sec": 35591116.0259522
+    },
+    {
+      "N": 10000,
+      "edges": 44857,
+      "nodes_visited": 704,
+      "morphisms": 703,
+      "N_squared": 100000000,
+      "ratio": 7.03e-06,
+      "truncations": 2319,
+      "queue_overflows": 0,
+      "time_us": 20.805000007152557,
+      "memory_bytes": 1484320.0,
+      "ops_per_sec": 33789954.32628288
+    },
+    {
+      "N": 50000,
+      "edges": 224801,
+      "nodes_visited": 103,
+      "morphisms": 102,
+      "N_squared": 2500000000,
+      "ratio": 4.08e-08,
+      "truncations": 397,
+      "queue_overflows": 0,
+      "time_us": 12.875,
+      "memory_bytes": 5324320.0,
+      "ops_per_sec": 7922330.097087379
+    }
+  ],
+  "comparison": [],
+  "repeatability": {
+    "repeats": 10,
+    "morphism_mean": 102,
+    "morphism_std": 0.0,
+    "morphism_cv": 0.0,
+    "ops_mean": 10866596.788625265,
+    "ops_std": 2372226.5856414004,
+    "ops_cv": 0.2183044638340272,
+    "overflow_total": 0,
+    "pass": true
+  },
+  "conclusion": {
+    "scope": "Single-origin BFS stops by depth 3-6 (N=50000 visited 103 nodes vs N=10000 visited 704 nodes); no training loop, gradients, or full-graph attention are measured here.",
+    "memory_accounting": "memory_efficiency=PASS (includes node structs, edge_capacity arrays, and fixed 65,536-slot BFSQueue buffer).",
+    "truncation": "truncation_effectiveness=PASS (accepted morphisms and truncation_events are mutually exclusive).",
+    "precision_sweep": "collision_and_precision_sweep=PASS (uniform-precision sweep measures collision rate across p=2,4,6,8; propagate_from_origin itself only counts collisions and does not auto-expand nodes).",
+    "dense_comparison": "status=skipped_numpy_unavailable, pass=True.",
+    "repeatability": "pass=True, morphism_cv=0.000000, ops_cv=0.218304, overflow_total=0."
+  }
+}

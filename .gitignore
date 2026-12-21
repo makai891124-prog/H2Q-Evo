@@ -32,7 +32,10 @@ data/
 __pycache__/
 *.py[cod]
 *$py.class
+*.o
 *.so
+*.dll
+*.dylib
 .Python
 build/
 develop-eggs/
